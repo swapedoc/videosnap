@@ -13,13 +13,18 @@ CORS(app)
 
 TEMP_DIR = tempfile.gettempdir()
 
-# Track active jobs
 jobs = {}
 jobs_lock = threading.Lock()
 
+# Bypass bot detection on server IPs (Railway, etc.)
+COMMON_FLAGS = [
+    "--no-check-certificates",
+    "--extractor-args", "youtube:player_client=android,web",
+    "--add-header", "User-Agent:Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+]
+
 
 def cleanup_job_files(job_id):
-    """Delete all temp files for a job."""
     for f in glob.glob(os.path.join(TEMP_DIR, f"{job_id}_*")):
         try:
             os.remove(f)
@@ -29,31 +34,19 @@ def cleanup_job_files(job_id):
 
 def run_download(job_id, url, quality, download_type):
     with jobs_lock:
-        jobs[job_id] = {
-            "status": "starting",
-            "progress": 0,
-            "filepath": "",
-            "filename": "",
-            "error": ""
-        }
+        jobs[job_id] = {"status": "starting", "progress": 0, "filepath": "", "filename": "", "error": ""}
 
     output_template = os.path.join(TEMP_DIR, f"{job_id}_%(title)s.%(ext)s")
 
     if download_type == "audio":
         cmd = [
-            "yt-dlp",
+            "yt-dlp", *COMMON_FLAGS,
             "-f", "bestaudio/best",
-            "-x", "--audio-format", "mp3",
-            "--audio-quality", "0",
-            "-o", output_template,
-            "--newline", "--progress",
-            "--no-playlist",
-            url
+            "-x", "--audio-format", "mp3", "--audio-quality", "0",
+            "-o", output_template, "--newline", "--progress", "--no-playlist", url
         ]
     else:
-        if quality == "best":
-            format_str = "bestvideo[vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-        elif quality == "1080":
+        if quality == "1080":
             format_str = "bestvideo[vcodec^=avc][height<=1080]+bestaudio[ext=m4a]/bestvideo[height<=1080][ext=mp4]+bestaudio/best[height<=1080]"
         elif quality == "720":
             format_str = "bestvideo[vcodec^=avc][height<=720]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio/best[height<=720]"
@@ -63,27 +56,20 @@ def run_download(job_id, url, quality, download_type):
             format_str = "bestvideo[vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
 
         cmd = [
-            "yt-dlp",
+            "yt-dlp", *COMMON_FLAGS,
             "-f", format_str,
             "--merge-output-format", "mp4",
             "--postprocessor-args", "ffmpeg:-vcodec libx264 -acodec aac -movflags +faststart",
-            "-o", output_template,
-            "--newline", "--progress",
-            "--no-playlist",
-            url
+            "-o", output_template, "--newline", "--progress", "--no-playlist", url
         ]
 
     try:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1
-        )
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        output_lines = []
 
         for line in process.stdout:
             line = line.strip()
+            output_lines.append(line)
             if "[download]" in line and "%" in line:
                 try:
                     for p in line.split():
@@ -117,27 +103,27 @@ def run_download(job_id, url, quality, download_type):
                 filepath = max(matches, key=os.path.getsize)
                 clean_name = os.path.basename(filepath).replace(f"{job_id}_", "")
                 with jobs_lock:
-                    jobs[job_id]["filepath"] = filepath
-                    jobs[job_id]["filename"] = clean_name
-                    jobs[job_id]["status"] = "done"
-                    jobs[job_id]["progress"] = 100
+                    jobs[job_id].update({"filepath": filepath, "filename": clean_name, "status": "done", "progress": 100})
             else:
                 with jobs_lock:
-                    jobs[job_id]["status"] = "error"
-                    jobs[job_id]["error"] = "File not found after download."
+                    jobs[job_id].update({"status": "error", "error": "File not found after download."})
         else:
+            error_msg = "Download failed. Check the URL or try a different quality."
+            for line in reversed(output_lines):
+                if "ERROR" in line or "error" in line.lower():
+                    clean = line.replace("ERROR: ", "").strip()
+                    if clean:
+                        error_msg = clean[:300]
+                    break
             with jobs_lock:
-                jobs[job_id]["status"] = "error"
-                jobs[job_id]["error"] = "Download failed. Check the URL or try a different quality."
+                jobs[job_id].update({"status": "error", "error": error_msg})
 
     except FileNotFoundError:
         with jobs_lock:
-            jobs[job_id]["status"] = "error"
-            jobs[job_id]["error"] = "yt-dlp not installed on server."
+            jobs[job_id].update({"status": "error", "error": "yt-dlp not installed on server."})
     except Exception as e:
         with jobs_lock:
-            jobs[job_id]["status"] = "error"
-            jobs[job_id]["error"] = str(e)
+            jobs[job_id].update({"status": "error", "error": str(e)})
 
 
 @app.route("/")
@@ -153,8 +139,8 @@ def get_info():
         return jsonify({"error": "URL required"}), 400
     try:
         result = subprocess.run(
-            ["yt-dlp", "--dump-json", "--no-playlist", url],
-            capture_output=True, text=True, timeout=25
+            ["yt-dlp", *COMMON_FLAGS, "--dump-json", "--no-playlist", url],
+            capture_output=True, text=True, timeout=30
         )
         if result.returncode == 0:
             info = json.loads(result.stdout)
@@ -165,7 +151,8 @@ def get_info():
                 "uploader": info.get("uploader", ""),
                 "platform": info.get("extractor_key", ""),
             })
-        return jsonify({"error": "Could not fetch video info. Check the URL."}), 400
+        err = (result.stderr or result.stdout or "Could not fetch video info.")[:300]
+        return jsonify({"error": err}), 400
     except subprocess.TimeoutExpired:
         return jsonify({"error": "Request timed out. Try again."}), 408
     except Exception as e:
@@ -178,15 +165,12 @@ def start_download():
     url = data.get("url", "").strip()
     quality = data.get("quality", "best")
     download_type = data.get("type", "video")
-
     if not url:
         return jsonify({"error": "URL is required"}), 400
-
     job_id = str(uuid.uuid4())
     thread = threading.Thread(target=run_download, args=(job_id, url, quality, download_type))
     thread.daemon = True
     thread.start()
-
     return jsonify({"job_id": job_id})
 
 
@@ -196,26 +180,17 @@ def get_status(job_id):
         job = jobs.get(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
-    # Don't expose server filepath to client
-    return jsonify({
-        "status": job["status"],
-        "progress": job["progress"],
-        "filename": job["filename"],
-        "error": job["error"]
-    })
+    return jsonify({"status": job["status"], "progress": job["progress"], "filename": job["filename"], "error": job["error"]})
 
 
 @app.route("/api/file/<job_id>")
 def serve_file(job_id):
     with jobs_lock:
         job = jobs.get(job_id)
-
     if not job or job["status"] != "done":
         return jsonify({"error": "File not ready"}), 404
-
     filepath = job["filepath"]
     filename = job["filename"]
-
     if not os.path.exists(filepath):
         return jsonify({"error": "File no longer exists"}), 404
 
@@ -223,7 +198,7 @@ def serve_file(job_id):
     def cleanup(response):
         def delete_later():
             import time
-            time.sleep(60)  # Give 60s buffer after sending
+            time.sleep(60)
             cleanup_job_files(job_id)
             with jobs_lock:
                 jobs.pop(job_id, None)
@@ -232,11 +207,18 @@ def serve_file(job_id):
         t.start()
         return response
 
-    return send_file(
-        filepath,
-        as_attachment=True,
-        download_name=filename
-    )
+    return send_file(filepath, as_attachment=True, download_name=filename)
+
+
+@app.route("/api/health")
+def health():
+    """Useful for debugging — shows yt-dlp version on the server."""
+    try:
+        r = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=5)
+        version = r.stdout.strip()
+    except Exception as e:
+        version = f"error: {e}"
+    return jsonify({"status": "ok", "yt_dlp_version": version})
 
 
 if __name__ == "__main__":
